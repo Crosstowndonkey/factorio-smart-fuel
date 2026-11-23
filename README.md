@@ -50,3 +50,5 @@ remote.call("smart-fuel", "kind", entity) -- "vehicle", "stationary", "reactor",
 
 ## License
 MIT - see [LICENSE](LICENSE).
+
+Questions, bug reports or ideas: come and chat on the [Donkeywork Games Discord](https://discord.gg/AabyFdsP5p) (#mod-bugs for bugs).

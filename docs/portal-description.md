@@ -39,3 +39,5 @@ remote.call("smart-fuel", "kind", entity) -- "vehicle", "stationary", "reactor",
 ```
 
 Source code and tests: [GitHub](https://github.com/Crosstowndonkey/factorio-smart-fuel) (MIT). From the author of [Smart Turret Ammo](https://mods.factorio.com/mod/smart-turret-ammo).
+
+Questions, bug reports or ideas: come and chat on the [Donkeywork Games Discord](https://discord.gg/AabyFdsP5p) (#mod-bugs for bugs).
