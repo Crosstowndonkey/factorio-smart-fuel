@@ -50,9 +50,10 @@ remote.call("smart-fuel", "kind", entity) -- "vehicle", "stationary", "reactor",
 ```
 
 ## Development
-- `tools/run_tests.sh` - runs the test harness headless in a throwaway folder on a fixed, enemy-free map (40 checks:
-  `tests/sf-tests` with the 0.1.1 QA scenarios in `qa.lua`, and `tests/sf-migration`, which loads a save made with
-  0.1.0). It never touches `~/.factorio`.
+- `tools/run_tests.sh` - runs the test harness headless in a throwaway folder on a fixed, enemy-free map (48 checks:
+  `tests/sf-tests` with the 0.1.1 QA scenarios in `qa.lua`, `tests/sf-migration`, which loads a save made with
+  0.1.0, and `tests/sf-baseonly`, the base game without Space Age or the Quality mod). `SF_SRC=<dir>` runs the
+  base-only suite on another copy of the mod. It never touches `~/.factorio`.
 - `tools/package.sh` - builds `dist/smart-fuel_<version>.zip`.
 - `tools/publish.py [--first]` - publishes on the mod portal (API key in `~/.config/factorio/modportal-api-key`).
 

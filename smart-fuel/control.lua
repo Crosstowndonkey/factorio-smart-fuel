@@ -65,13 +65,14 @@ local function as_set(t)
   return set
 end
 
--- The qualities a player can have, lowest first: {name, level}.
+-- The qualities a player can have, lowest first: {name, level}. "normal" always counts: without the Quality mod
+-- (no Space Age, Space Exploration, Krastorio 2...) the game marks it hidden, yet every item is normal quality.
 local quality_cache
 local function qualities()
   if not quality_cache then
     quality_cache = {}
     for name, q in pairs(prototypes.quality) do
-      if not q.hidden then table.insert(quality_cache, {name = name, level = q.level}) end
+      if not q.hidden or name == "normal" then table.insert(quality_cache, {name = name, level = q.level}) end
     end
     table.sort(quality_cache, function(a, b) return a.level < b.level end)
   end

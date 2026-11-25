@@ -40,3 +40,19 @@ JSON
   --benchmark-ticks 1510 --benchmark-runs 1 > "$WORK/migration.log" 2>&1 || true
 grep -E "^STA" "$WORK/migration.log" || true
 grep -q "Error" "$WORK/migration.log" && sed -n "/Error/,+12p" "$WORK/migration.log" | head -30 || true
+
+# The base game alone (no Space Age, no Quality mod: the "normal" quality is hidden there). SF_SRC=<dir> tests another
+# copy of the mod (used to prove a bug on an old version).
+mkdir -p "$WORK/base/mods"
+ln -s "${SF_SRC:-$ROOT/smart-fuel}" "$WORK/base/mods/smart-fuel"
+ln -s "$ROOT/tests/sf-baseonly" "$WORK/base/mods/sf-baseonly"
+cat > "$WORK/base/mods/mod-list.json" <<JSON
+{"mods":[{"name":"base","enabled":true},{"name":"space-age","enabled":false},{"name":"quality","enabled":false},
+{"name":"elevated-rails","enabled":false},{"name":"recycler","enabled":false},
+{"name":"smart-fuel","enabled":true},{"name":"sf-baseonly","enabled":true}]}
+JSON
+"$FACTORIO" -c "$WORK/config.ini" --mod-directory "$WORK/base/mods" --create "$WORK/base.zip" --map-gen-settings "$ROOT/tests/map-gen-settings.json" > "$WORK/base-create.log" 2>&1 || { cat "$WORK/base-create.log"; exit 1; }
+"$FACTORIO" -c "$WORK/config.ini" --mod-directory "$WORK/base/mods" --benchmark "$WORK/base.zip" \
+  --benchmark-ticks 3010 --benchmark-runs 1 > "$WORK/base.log" 2>&1 || true
+grep -E "^STA" "$WORK/base.log" || true
+grep -q "Error" "$WORK/base.log" && sed -n "/Error/,+12p" "$WORK/base.log" | head -30 || true

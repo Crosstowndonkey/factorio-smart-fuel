@@ -1,4 +1,9 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.1.2
+Date: 2026-11-25
+  Bugfixes:
+    - Without the Quality mod (no Space Age, or with Space Exploration or Krastorio 2 alone) the mod did nothing: no machine or vehicle was ever fuelled automatically, because the game marks the normal quality as hidden there. Normal quality now always counts.
+---------------------------------------------------------------------------------------------------
 Version: 0.1.1
 Date: 2026-11-25
   Bugfixes:
