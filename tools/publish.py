@@ -5,7 +5,10 @@ Reads the API key from ~/.config/factorio/modportal-api-key (never pass it on th
 The key needs the usages "ModPortal: Publish Mods", "ModPortal: Upload Mods" and "ModPortal: Edit Mods"
 (factorio.com/profile > API keys).
 
-Usage: tools/publish.py [--first]   (--first = brand-new mod: publish, then set details and gallery)
+Usage: tools/publish.py [--first | --details]
+  (nothing)  upload a new release (the page text is NOT changed - use --details for that)
+  --details  update the portal page text from docs/portal-description.md (and the tags); uploads no release
+  --first    brand-new mod: publish, then set details and gallery
 Runs tools/package.sh first, so the zip is always fresh.
 """
 import json
@@ -45,6 +48,12 @@ def curl(url, fields, auth=True):
 
 
 def main():
+    if "--details" in sys.argv:
+        details = curl(f"{API}/edit_details", [("mod", MOD), ("description", "<" + os.path.join(ROOT, "docs", "portal-description.md")),
+                                               ("tags", "logistic-network"), ("tags", "trains"), ("homepage", SOURCE)])
+        print("Details:", details)
+        print(f"https://mods.factorio.com/mod/{MOD}")
+        return
     first = "--first" in sys.argv
     zip_path = subprocess.run([os.path.join(ROOT, "tools", "package.sh")], capture_output=True, text=True,
                               check=True).stdout.strip()

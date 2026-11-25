@@ -1,4 +1,25 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.1.1
+Date: 2026-11-25
+  Bugfixes:
+    - Machines could be left empty for good: when several saw the same small stock of fuel, they all asked for it, the ones that missed out waited forever and never took the other fuel in storage. Machines now share: none asks for fuel another one is already waiting for.
+    - A request that gets no delivery for 20 seconds while its fuel is gone is cancelled, and the machine gets whatever fuel there is. Stuck requests in saves from 0.1.0 are cleared the same way.
+    - A nuclear reactor stopped getting fuel cells for good when its used-up cells had nowhere to go (no free storage). It now gets new cells anyway.
+    - Swapping a vehicle's fuel took the old fuel out a few seconds before the new fuel arrived, so a train that left in between ran on what it was burning. The new fuel now goes into a free slot first and the old fuel comes out after; a car with one fuel slot swaps only when nobody is in it.
+    - A request on a vehicle that drove off before the robots came stayed open and blocked all refuelling.
+    - Biter eggs, pentapod eggs, Gleba fruit, mash, jelly and seeds counted as basic fuel: a car could be given biter eggs (which hatch), and a machine fruit or seeds. Fuel that spoils and seeds are now never chosen automatically, unless a machine burns nothing else.
+    - Spoilage was put in machines before coal whenever the network had any. Basic fuel now comes first, then spoilage, then solid fuel.
+    - Fusion reactors were filled with 50 fusion power cells like a furnace. They are now treated like nuclear reactors (2 cells).
+    - A picked fuel with a quality the game doesn't have (a blueprint from a game with other mods) crashed the game.
+    - Machines marked for deconstruction or upgrade no longer ask for fuel.
+  Changes:
+    - Quality: vehicles rank fuel by its real bonus, which quality raises in Factorio 2.1 (legendary rocket fuel beats normal nuclear fuel). Normal fuel is no longer swapped for the same fuel of a higher quality, and machines use normal fuel before quality fuel (quality makes no difference to them), so your quality fuel isn't burned for nothing.
+    - Personal roboports and spidertrons no longer count as a supply, so the mod never hands out the fuel you carry. New setting "Use fuel carried by players and spidertrons" (off) turns it back on.
+    - Networks with no construction robots no longer count as a supply.
+    - A machine's picked fuel is kept through upgrades (stone to steel furnace, quality), when it is destroyed and rebuilt from its ghost, and when another mod copies it. Picking a different fuel takes effect at once.
+    - A picked fuel that is in "Fuels never used at all" is no longer used.
+    - Full machines are skipped before the network search, so big bases cost less.
+---------------------------------------------------------------------------------------------------
 Version: 0.1.0
 Date: 2026-11-02
   Features:

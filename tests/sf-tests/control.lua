@@ -1,5 +1,7 @@
 -- Test harness for Smart Fuel (not part of the mod). Builds a base with every kind of burner, lets the game
--- run, then checks each one and prints PASS / FAIL lines.
+-- run, then checks each one and prints PASS / FAIL lines. qa.lua adds the scenarios from the 0.1.1 QA pass.
+
+local qa = require("qa")
 
 local function fuel_of(e)
   local inv = e.get_fuel_inventory()
@@ -84,6 +86,7 @@ script.on_init(function()
   for _, e in pairs(T) do script.raise_script_built{entity = e} end
   remote.call("smart-fuel", "set_fuel", T.locked_boiler, "solid-fuel", "normal")
   remote.call("smart-fuel", "set_fuel", T.locked_furnace, "rocket-fuel", "normal")
+  qa.setup(f)
 end)
 
 local function check(name, ok, detail)
@@ -92,6 +95,11 @@ local function check(name, ok, detail)
 end
 
 script.on_event(defines.events.on_tick, function(e)
+  qa.on_tick(e.tick)
+  if e.tick == 6000 then
+    qa.final_checks(check)
+    print("STA DONE failures=" .. (storage.failed or 0))
+  end
   if e.tick ~= 4000 then return end
   local T = storage.T
   local n, q, c
@@ -151,5 +159,4 @@ script.on_event(defines.events.on_tick, function(e)
   else
     check("the blueprint ghost was built by robots", false, "no furnace there")
   end
-  print("STA DONE failures=" .. (storage.failed or 0))
 end)

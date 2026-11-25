@@ -1,23 +1,31 @@
 -- Smart Fuel
 -- Keeps everything that burns fuel (furnaces, boilers, burner drills and inserters, locomotives, cars, heating
--- towers, nuclear reactors, biochambers, and modded burners) fuelled.
+-- towers, nuclear and fusion reactors, biochambers, captive spawners, and modded burners) fuelled.
 --
 -- How it works: every burner is checked in rotation. When its fuel runs low, the mod creates an "item request"
 -- for it - the same thing a blueprint makes when it asks for modules - and construction robots bring the fuel
 -- from the logistic network (on space platforms, the hub throws it across). Machines that inserters keep full
 -- never run low, so they are left alone.
 --
--- Four kinds of burner, each with its own rule for "which fuel":
+-- The mod keeps track of its own open requests: what they are still waiting for is "reserved", so ten furnaces
+-- don't all ask for the same fifty coal. A request that stops moving while its fuel is gone is cancelled, so the
+-- machine can be fuelled with whatever there is instead.
+--
+-- Five kinds of burner, each with its own rule for "which fuel":
 --   vehicle    (locomotive, car, tank)       the best fuel: biggest speed + acceleration bonus; swaps worse fuel out
 --   stationary (furnace, boiler, drill, ...) the most plentiful basic fuel; never the fuels listed in the settings
---   reactor    (burns nuclear fuel)          a few fuel cells; used-up cells are taken away
+--   reactor    (burns nuclear / fusion fuel) a few fuel cells; used-up cells are taken away
 --   nutrients  (biochamber)                  a small amount of nutrients, because they spoil
---   heater     (heating tower)               like stationary, but only when switched on (they burn ~40 MW)
+--   heater     (heating tower)               like stationary, but only when the setting is on (they burn ~40 MW)
+--
+-- Automatic choices never use fuel that spoils (fruit, mash, jelly, eggs - eggs hatch!) or seeds, unless the
+-- machine can burn nothing else (biochambers, captive spawners).
 --
 -- The player can also pick the fuel for one machine (a panel beside its window); that fuel is then the only one used.
 
 local VEHICLE_TYPES = {["locomotive"] = true, ["car"] = true, ["spider-vehicle"] = true}
 local CHECK_INTERVAL = 60 -- each burner is checked at most once per this many ticks
+local STALE_TICKS = 1200 -- an open request with no delivery for this long, and no fuel left for it, is cancelled
 local FUEL = defines.inventory.fuel
 local BURNT = defines.inventory.burnt_result
 
@@ -40,6 +48,7 @@ local function read_settings()
   cfg.heaters = s["sf-heating-towers"].value
   cfg.nutrient_keep = s["sf-nutrient-keep"].value
   cfg.remove_burnt = s["sf-remove-burnt"].value
+  cfg.use_personal = s["sf-use-personal-roboports"].value
   cfg.per_tick = s["sf-per-tick"].value
 end
 
@@ -56,6 +65,7 @@ local function as_set(t)
   return set
 end
 
+-- The qualities a player can have, lowest first: {name, level}.
 local quality_cache
 local function qualities()
   if not quality_cache then
@@ -63,23 +73,32 @@ local function qualities()
     for name, q in pairs(prototypes.quality) do
       if not q.hidden then table.insert(quality_cache, {name = name, level = q.level}) end
     end
-    table.sort(quality_cache, function(a, b) return a.level > b.level end)
+    table.sort(quality_cache, function(a, b) return a.level < b.level end)
   end
   return quality_cache
 end
 
--- Every fuel item, once: {name, categories (set), bonus (vehicle speed + acceleration), value, stack}
+-- Every fuel item, once: {name, categories (set), acc, top, acc_q, top_q (vehicle bonuses, and how much each
+-- quality level adds - new in Factorio 2.1), bonus (speed + acceleration at normal quality), value, stack,
+-- spoils (it rots: fruit, mash, nutrients, eggs), avoid (never chosen automatically: eggs hatch, seeds are
+-- for planting)}
 local fuel_cache
 local function all_fuels()
   if not fuel_cache then
     fuel_cache = {}
     for name, item in pairs(prototypes.get_item_filtered{{filter = "fuel"}}) do
+      local acc, top = item.fuel_acceleration_multiplier or 1, item.fuel_top_speed_multiplier or 1
       table.insert(fuel_cache, {
         name = name,
         categories = as_set(item.fuel_categories),
-        bonus = (item.fuel_acceleration_multiplier or 1) + (item.fuel_top_speed_multiplier or 1),
+        acc = acc, top = top,
+        acc_q = item.fuel_acceleration_multiplier_quality_bonus or 0,
+        top_q = item.fuel_top_speed_multiplier_quality_bonus or 0,
+        bonus = acc + top,
         value = item.fuel_value or 0,
         stack = item.stack_size,
+        spoils = item.get_spoil_ticks() > 0,
+        avoid = item.spoil_to_trigger_result ~= nil or item.plant_result ~= nil,
       })
     end
     table.sort(fuel_cache, function(a, b) return a.name < b.name end) -- a fixed order, the same everywhere
@@ -95,7 +114,7 @@ local function kind_of(proto)
   local burner = proto.burner_prototype
   if not burner then kind_cache[proto.name] = false return nil end
   local cats = as_set(burner.fuel_categories)
-  if cats["nuclear"] then k = "reactor"
+  if cats["nuclear"] or cats["fusion"] then k = "reactor"
   elseif cats["nutrients"] then k = "nutrients"
   elseif proto.type == "reactor" then k = "heater" -- a heating tower (a "reactor" that burns ordinary fuel)
   elseif VEHICLE_TYPES[proto.type] then k = "vehicle"
@@ -104,37 +123,79 @@ local function kind_of(proto)
   return k
 end
 
--- The fuels this burner may use, already filtered by the settings, in the order to try them.
--- Vehicles: best first. Others: basic fuels (no vehicle bonus) first, then the smallest bonus first.
+local function burns(cats, f)
+  for c in pairs(f.categories) do if cats[c] then return true end end
+  return false
+end
+
+-- Machines rank fuels in groups: basic fuel (no vehicle bonus: coal, wood, carbon) first, then fuel worse than
+-- basic (spoilage: burn the junk before anything good), then fuel with a bonus, smallest bonus first.
+local function machine_group(f)
+  if f.bonus == 2 then return 0 end
+  if f.bonus < 2 then return 1 end
+  return 1 + f.bonus
+end
+
+-- The fuels this burner may use automatically, already filtered by the settings, in the order to try them.
+-- Machines: a list of fuels {name, bonus, ...}, best group first.
+-- Vehicles: a list of options {name, quality, level, bonus, value}, one per fuel and quality, best first
+-- (quality raises a fuel's vehicle bonus; on a tie the lower quality is used first, even if it holds less energy,
+-- so quality fuel is only burned when it is better).
 local candidate_cache = {}
 local function candidates_for(entity)
   local proto = entity.prototype
   local list = candidate_cache[proto.name]
   if list then return list end
-  list = {}
   local kind = kind_of(proto)
   local cats = as_set(proto.burner_prototype.fuel_categories)
+  local machine = kind == "stationary" or kind == "heater"
+  local fuels, any_fresh = {}, false
   for _, f in ipairs(all_fuels()) do
-    local fits = false
-    for c in pairs(f.categories) do if cats[c] then fits = true break end end
-    if fits and not cfg.never[f.name] and not ((kind == "stationary" or kind == "heater") and cfg.stationary_never[f.name]) then
-      table.insert(list, f)
+    if burns(cats, f) and not f.avoid and not cfg.never[f.name] and not (machine and cfg.stationary_never[f.name]) then
+      table.insert(fuels, f)
+      if not f.spoils then any_fresh = true end
     end
   end
+  -- fuel that spoils only for a burner that has nothing else (biochambers, captive spawners)
+  if any_fresh then
+    local fresh = {}
+    for _, f in ipairs(fuels) do if not f.spoils then table.insert(fresh, f) end end
+    fuels = fresh
+  end
+  list = {}
   if kind == "vehicle" then
+    for _, f in ipairs(fuels) do
+      for _, q in ipairs(qualities()) do
+        table.insert(list, {name = f.name, quality = q.name, level = q.level, value = f.value,
+          bonus = (f.acc + f.acc_q * q.level) + (f.top + f.top_q * q.level)})
+      end
+    end
     table.sort(list, function(a, b)
-      if a.bonus ~= b.bonus then return a.bonus > b.bonus end
+      if math.abs(a.bonus - b.bonus) > 1e-9 then return a.bonus > b.bonus end
+      if a.level ~= b.level then return a.level < b.level end -- (quality fuel only when it's better)
       if a.value ~= b.value then return a.value > b.value end
       return a.name < b.name
     end)
   else
+    for _, f in ipairs(fuels) do table.insert(list, f) end
     table.sort(list, function(a, b)
-      if a.bonus ~= b.bonus then return a.bonus < b.bonus end
+      local ga, gb = machine_group(a), machine_group(b)
+      if ga ~= gb then return ga < gb end
       return a.name < b.name
     end)
   end
   candidate_cache[proto.name] = list
   return list
+end
+
+-- The vehicle option for this fuel + quality, or nil if the automatic rules don't use it.
+local function vehicle_option(candidates, name, quality)
+  for _, o in ipairs(candidates) do if o.name == name and o.quality == quality then return o end end
+end
+-- Is this fuel one this machine may use automatically?
+local function machine_allows(candidates, name)
+  for _, f in ipairs(candidates) do if f.name == name then return true end end
+  return false
 end
 
 local function reset_caches()
@@ -147,26 +208,122 @@ end
 -- Where the fuel comes from
 ---------------------------------------------------------------------------------------------------------
 
-local function supply_counter(entity)
+-- Is this a personal roboport's network (a player's armour, a spidertron, a tank)? Remembered per network,
+-- since a network never changes between fixed and mobile. (Only a speed-up: every machine in a multiplayer
+-- game works out the same answer, so it doesn't need to be saved.)
+local mobile_cache = {}
+local function is_mobile(net)
+  local id = net.network_id
+  local mobile = mobile_cache[id]
+  if mobile == nil then
+    local cell = net.cells[1]
+    mobile = cell ~= nil and cell.mobile or false
+    mobile_cache[id] = mobile
+  end
+  return mobile
+end
+
+-- Where this burner's fuel can come from: a list of {id, net} (logistic networks with construction robots that
+-- reach it) or {id, inv} (a space platform's hub), or nil when nothing can deliver to it. Personal roboports
+-- only count when the setting allows it, so the mod never hands out the fuel a player or spidertron carries.
+local function supply_sources(entity)
   local platform = entity.surface.platform
   if platform then
     local hub = platform.hub
     if not (hub and hub.valid) then return nil end
     local inv = hub.get_inventory(defines.inventory.hub_main)
     if not inv then return nil end
-    return function(name, quality) return inv.get_item_count({name = name, quality = quality}) end
+    return {{id = "hub:" .. platform.index, inv = inv}}
   end
-  local networks = entity.surface.find_logistic_networks_by_construction_area(entity.position, entity.force)
-  if #networks == 0 then return nil end
-  return function(name, quality)
-    local best = 0
-    for _, net in pairs(networks) do
-      if net.valid then
-        local n = net.get_item_count({name = name, quality = quality})
-        if n > best then best = n end
-      end
+  local sources = {}
+  for _, net in pairs(entity.surface.find_logistic_networks_by_construction_area(entity.position, entity.force)) do
+    if net.valid and net.all_construction_robots > 0 and (cfg.use_personal or not is_mobile(net)) then
+      table.insert(sources, {id = net.network_id, net = net})
     end
-    return best
+  end
+  if #sources == 0 then return nil end
+  return sources
+end
+
+local function item_key(name, quality) return name .. "/" .. quality end
+
+-- How many of this fuel a burner may still ask for: what the best source holds, minus what this mod's other
+-- open requests from that source are still waiting for. Returns the count and the id of that source.
+-- (The game's own count already leaves out items robots are on their way to fetch; it doesn't know about
+-- requests no robot has picked up yet - that is what the reservations are for.)
+-- own: the burner's own open request, which doesn't count against itself.
+local function free_count(sources, name, quality, own)
+  local id_q = {name = name, quality = quality}
+  local key = item_key(name, quality)
+  local best, best_id = 0, nil
+  for _, src in pairs(sources) do
+    local n = src.inv and src.inv.get_item_count(id_q) or src.net.get_item_count(id_q)
+    local by_source = storage.reserved[src.id]
+    local r = by_source and by_source[key] or 0
+    if own and own.supply == src.id and own.key == key then r = r - own.remaining end
+    n = n - r
+    if n > best then best, best_id = n, src.id end
+  end
+  return best, best_id
+end
+
+---------------------------------------------------------------------------------------------------------
+-- The mod's open requests
+--   storage.pending[unit_number] = {proxy, name, quality, key, supply, remaining, removing, progress_tick}
+--     (name is nil for a request that only takes fuel away)
+--   storage.reserved[source id][item key] = how many items open requests from that source still need
+---------------------------------------------------------------------------------------------------------
+
+local function reserve(supply, key, count)
+  local by_source = storage.reserved[supply]
+  if not by_source then
+    by_source = {}
+    storage.reserved[supply] = by_source
+  end
+  by_source[key] = (by_source[key] or 0) + count
+end
+
+-- How many items a request still has to take away.
+local function removal_left(proxy)
+  local n = 0
+  for _, plan in pairs(proxy.removal_plan or {}) do
+    for _, pos in pairs(plan.items.in_inventory or {}) do n = n + (pos.count or 1) end
+  end
+  return n
+end
+
+-- Once a second: re-count what every open request still needs (it shrinks as robots deliver), note which
+-- ones made progress, and forget the finished ones. Rebuilding the totals from scratch keeps them exact.
+local function refresh_pending()
+  storage.reserved = {}
+  for unit, p in pairs(storage.pending) do
+    if p.proxy.valid then
+      local left = 0
+      if p.name then
+        for _, r in pairs(p.proxy.item_requests) do
+          if r.name == p.name and (r.quality or "normal") == p.quality then left = left + r.count end
+        end
+      end
+      local removing = removal_left(p.proxy)
+      if left < p.remaining or removing < p.removing then p.progress_tick = game.tick end
+      p.remaining = left
+      p.removing = removing
+      if left > 0 then reserve(p.supply, p.key, left) end
+    else
+      storage.pending[unit] = nil
+    end
+  end
+end
+
+-- Withdraw this burner's open request (robots already carrying items take them back to storage).
+local function cancel_request(unit)
+  local p = storage.pending[unit]
+  if not p then return end
+  storage.pending[unit] = nil
+  if p.proxy.valid then p.proxy.destroy() end
+  if p.name then
+    local by_source = storage.reserved[p.supply]
+    if by_source and by_source[p.key] then by_source[p.key] = math.max(0, by_source[p.key] - p.remaining) end
   end
 end
 
@@ -174,19 +331,28 @@ end
 -- Deciding what a burner should ask for
 ---------------------------------------------------------------------------------------------------------
 
-local function first_stack(inv)
+-- Every fuel stack: {name, quality, level, count, index (0-based)}.
+local function stacks_of(inv)
+  local list = {}
   for i = 1, #inv do
     local s = inv[i]
     if s.valid_for_read then
-      return {name = s.name, quality = s.quality.name, level = s.quality.level, count = s.count, index = i - 1}
+      table.insert(list, {name = s.name, quality = s.quality.name, level = s.quality.level, count = s.count, index = i - 1})
     end
   end
+  return list
 end
 
 local function first_empty_slot(inv)
   for i = 1, #inv do
     if not inv[i].valid_for_read then return i - 1 end
   end
+end
+
+local function total_of(stacks, name, quality)
+  local n = 0
+  for _, s in ipairs(stacks) do if s.name == name and s.quality == quality then n = n + s.count end end
+  return n
 end
 
 -- How much of this fuel to put in.
@@ -196,73 +362,251 @@ local function amount_for(kind, fuel_name)
   if kind == "nutrients" then return math.min(cfg.nutrient_keep, stack) end
   return math.max(1, math.floor(stack * cfg.fill))
 end
+local function refill_below(keep) return math.max(1, math.floor(keep * cfg.refill)) end
 
-local function insert_plan(name, quality, count, slot)
-  return {id = {name = name, quality = quality}, items = {in_inventory = {{inventory = FUEL, stack = slot, count = count}}}}
-end
 local function removal_of(stack, inventory_id)
   return {id = {name = stack.name, quality = stack.quality}, items = {in_inventory = {{inventory = inventory_id, stack = stack.index, count = stack.count}}}}
 end
 
-local function send(entity, modules, removal)
-  if #modules == 0 and #removal == 0 then return end
-  entity.surface.create_entity{
+-- Send a request: insert (nil, or {name, quality, count, slot, supply}) and a list of removals. Remembers it and
+-- reserves its items.
+local function request(entity, insert, removal)
+  if not insert and #removal == 0 then return end
+  local proxy = entity.surface.create_entity{
     name = "item-request-proxy", position = entity.position, force = entity.force, target = entity,
-    modules = modules, removal_plan = (#removal > 0) and removal or nil,
+    modules = insert and {{id = {name = insert.name, quality = insert.quality},
+      items = {in_inventory = {{inventory = FUEL, stack = insert.slot, count = insert.count}}}}} or {},
+    removal_plan = (#removal > 0) and removal or nil,
   }
-end
-
--- Is this fuel one this burner may use?
-local function allowed(candidates, name)
-  for _, f in ipairs(candidates) do if f.name == name then return f end end
-end
-
--- The fuel to put in an empty slot: {name, quality, have} or nil.
-local function choose(kind, candidates, available)
-  if kind == "vehicle" then
-    for _, f in ipairs(candidates) do
-      for _, q in ipairs(qualities()) do
-        local have = available(f.name, q.name)
-        if have > 0 then return {name = f.name, quality = q.name, have = have} end
-      end
-    end
-    return nil
+  if not proxy then return end
+  local p = {proxy = proxy, remaining = 0, removing = removal_left(proxy), progress_tick = game.tick}
+  if insert then
+    p.name, p.quality, p.key, p.supply = insert.name, insert.quality, item_key(insert.name, insert.quality), insert.supply
+    p.remaining = insert.count
+    reserve(p.supply, p.key, insert.count)
   end
-  -- stationary / reactor / nutrients: among the fuels with the smallest bonus that the network has any of,
-  -- take the one it has the most of
-  local best, best_bonus
-  for _, f in ipairs(candidates) do
-    if best and f.bonus > best_bonus then break end
+  storage.pending[entity.unit_number] = p
+end
+
+-- An insert of up to `count` of this fuel, if the supply has any spare (all of it, with need_all):
+-- {name, quality, count, slot, supply} or nil.
+local function insert_of(sources, name, quality, count, slot, need_all)
+  local have, supply = free_count(sources, name, quality)
+  if have <= 0 or (need_all and have < count) then return nil end
+  return {name = name, quality = quality, count = math.min(count, have), slot = slot, supply = supply}
+end
+
+-- The fuel to put in an empty slot of a machine (not a vehicle): the best group the supply has any of; in it,
+-- normal fuel before quality fuel (quality makes no difference to a machine, so it isn't burned while there is
+-- normal fuel); then the fuel the supply has the most of.
+local function choose_for_machine(kind, candidates, sources, slot)
+  local i = 1
+  while candidates[i] do
+    local group = machine_group(candidates[i])
+    local first, last = i, i
+    while candidates[last + 1] and machine_group(candidates[last + 1]) == group do last = last + 1 end
     for _, q in ipairs(qualities()) do
-      local have = available(f.name, q.name)
-      if have > 0 and (not best or have > best.have) then
-        best, best_bonus = {name = f.name, quality = q.name, have = have}, f.bonus
+      local best
+      for j = first, last do
+        local f = candidates[j]
+        local have, supply = free_count(sources, f.name, q.name)
+        if have > 0 and (not best or have > best.have) then best = {name = f.name, have = have, supply = supply} end
+      end
+      if best then
+        return {name = best.name, quality = q.name, count = math.min(amount_for(kind, best.name), best.have),
+                slot = slot, supply = best.supply}
+      end
+    end
+    i = last + 1
+  end
+  return nil
+end
+
+-- The best fuel there is for an empty slot of a vehicle.
+local function choose_for_vehicle(candidates, sources, slot)
+  for _, o in ipairs(candidates) do
+    local ins = insert_of(sources, o.name, o.quality, amount_for("vehicle", o.name), slot)
+    if ins then return ins end
+  end
+end
+
+-- Is someone in this vehicle, or is it part of a train running on its schedule? Then it may drive off at any
+-- moment, and taking its only fuel out (before the new fuel arrives) could strand it.
+local function may_leave(entity)
+  if entity.train then return not entity.train.manual_mode or entity.get_driver() ~= nil end
+  if entity.get_driver() then return true end
+  if entity.type == "car" and entity.get_passenger() then return true end
+  return false
+end
+
+-- Put `insert` into a vehicle without ever leaving it with no fuel: into an empty slot if there is one; else in
+-- place of the worst stack while other fuel stays in; a one-slot vehicle only when nobody can drive it off.
+-- (Robots take fuel out before they bring the new fuel, a few seconds apart.)
+-- out: the stacks that may be taken out, worst last.
+local function safe_swap(entity, inv, stacks, insert, out, removal)
+  local slot = first_empty_slot(inv)
+  if slot then
+    insert.slot = slot
+    return request(entity, insert, removal)
+  end
+  if #out > 0 and (#stacks > 1 or not may_leave(entity)) then
+    local worst = out[#out]
+    insert.slot = worst.index
+    table.insert(removal, removal_of(worst, FUEL))
+    return request(entity, insert, removal)
+  end
+  request(entity, nil, removal)
+end
+
+-- The player picked a fuel for this burner: use only that one.
+local function service_choice(entity, kind, inv, stacks, sources, choice, removal)
+  local keep = amount_for(kind, choice.name)
+  local mine, others = {}, {}
+  for _, s in ipairs(stacks) do
+    if s.name == choice.name and s.quality == choice.quality then table.insert(mine, s) else table.insert(others, s) end
+  end
+  local total = total_of(stacks, choice.name, choice.quality)
+  if #others > 0 and #mine > 0 then
+    -- the picked fuel is in: the rest goes back to storage
+    for _, o in ipairs(others) do table.insert(removal, removal_of(o, FUEL)) end
+    local ins = total < refill_below(keep) and insert_of(sources, choice.name, choice.quality, keep - total, mine[1].index)
+    return request(entity, ins or nil, removal)
+  end
+  if #others > 0 then
+    local ins = insert_of(sources, choice.name, choice.quality, keep, 0)
+    if not ins then return request(entity, nil, removal) end
+    if kind == "vehicle" then return safe_swap(entity, inv, stacks, ins, others, removal) end
+    -- machines don't drive off: swap straight away
+    for _, o in ipairs(others) do table.insert(removal, removal_of(o, FUEL)) end
+    ins.slot = others[1].index
+    return request(entity, ins, removal)
+  end
+  if total < refill_below(keep) then
+    local ins = insert_of(sources, choice.name, choice.quality, keep - total, mine[1] and mine[1].index or 0)
+    return request(entity, ins, removal)
+  end
+  request(entity, nil, removal)
+end
+
+local function service_vehicle(entity, inv, stacks, sources, removal)
+  local candidates = candidates_for(entity)
+  if #stacks == 0 then return request(entity, choose_for_vehicle(candidates, sources, 0), removal) end
+  -- the best stack in the vehicle; fuel the automatic rules don't use (the player put it in): leave it all alone
+  local best, best_opt
+  for _, s in ipairs(stacks) do
+    local o = vehicle_option(candidates, s.name, s.quality)
+    if not o then return request(entity, nil, removal) end
+    s.bonus = o.bonus
+    if not best or o.bonus > best_opt.bonus + 1e-9 then best, best_opt = s, o end
+  end
+  local keep = amount_for("vehicle", best.name)
+  local total = total_of(stacks, best.name, best.quality)
+  local by_bonus = {} -- every stack, worst last
+  for _, s in ipairs(stacks) do table.insert(by_bonus, s) end
+  table.sort(by_bonus, function(a, b) return a.bonus > b.bonus end)
+
+  if cfg.vehicle_upgrade then
+    -- the second half of a swap: better fuel is in, so the worse fuel goes back to storage
+    local worse = {}
+    for _, s in ipairs(stacks) do if s.bonus < best_opt.bonus - 1e-9 then table.insert(worse, s) end end
+    if #worse > 0 and total >= refill_below(keep) then
+      for _, s in ipairs(worse) do table.insert(removal, removal_of(s, FUEL)) end
+      return request(entity, nil, removal)
+    end
+    -- a full load of better fuel is spare: put it in (when that can be done without leaving the vehicle empty;
+    -- otherwise it is just topped up, below)
+    if first_empty_slot(inv) or #stacks > 1 or not may_leave(entity) then
+      for _, o in ipairs(candidates) do
+        if o.bonus <= best_opt.bonus + 1e-9 then break end
+        local ins = insert_of(sources, o.name, o.quality, amount_for("vehicle", o.name), 0, true)
+        if ins then return safe_swap(entity, inv, stacks, ins, by_bonus, removal) end
       end
     end
   end
-  return best
+
+  -- running low: top up with the same fuel, or put the best fuel there is in a free slot
+  if total < refill_below(keep) then
+    local ins = insert_of(sources, best.name, best.quality, keep - total, best.index)
+    if not ins then
+      local slot = first_empty_slot(inv)
+      ins = slot and choose_for_vehicle(candidates, sources, slot)
+    end
+    return request(entity, ins or nil, removal)
+  end
+  request(entity, nil, removal)
+end
+
+local function service_machine(entity, kind, inv, stacks, sources, removal)
+  local candidates = candidates_for(entity)
+  local loaded = stacks[1]
+  if not loaded then return request(entity, choose_for_machine(kind, candidates, sources, 0), removal) end
+  if not machine_allows(candidates, loaded.name) then return request(entity, nil, removal) end -- the player's fuel: leave it
+  local keep = amount_for(kind, loaded.name)
+  local total = total_of(stacks, loaded.name, loaded.quality)
+  if total < refill_below(keep) then
+    -- running low: top up with the same fuel, or put another fuel in a free slot
+    local ins = insert_of(sources, loaded.name, loaded.quality, keep - total, loaded.index)
+    if not ins then
+      local slot = first_empty_slot(inv)
+      ins = slot and choose_for_machine(kind, candidates, sources, slot)
+    end
+    return request(entity, ins or nil, removal)
+  end
+  request(entity, nil, removal)
+end
+
+-- Does this burner need fuel now? (Empty, or below the refill mark.)
+local function needs_fuel(entity, kind)
+  local inv = entity.get_fuel_inventory()
+  if not inv then return false end
+  local stacks = stacks_of(inv)
+  if #stacks == 0 then return true end
+  local s = stacks[1]
+  return total_of(stacks, s.name, s.quality) < refill_below(amount_for(kind, s.name))
+end
+
+local function enabled(kind)
+  if kind == "reactor" then return cfg.reactors end
+  if kind == "nutrients" then return cfg.biochambers end
+  if kind == "heater" then return cfg.heaters end
+  return true
+end
+
+-- A request is already open for this burner. Other people's requests (from a blueprint) are left alone.
+-- One of ours is cancelled if the burner is about to be removed; if nothing has been delivered for a while and
+-- there is no fuel left for it (the next check fuels the burner with what there is); or if all it still waits
+-- for is taking fuel away (say storage is full) while the burner needs fuel.
+local function check_open_request(entity, kind, proxy)
+  local unit = entity.unit_number
+  local p = storage.pending[unit]
+  if not (p and p.proxy.valid and p.proxy == proxy) then return end
+  if entity.to_be_deconstructed() or entity.to_be_upgraded() or not enabled(kind) then
+    cancel_request(unit)
+  elseif p.remaining == 0 then
+    if p.removing > 0 and needs_fuel(entity, kind) then cancel_request(unit) end
+  elseif game.tick - p.progress_tick >= STALE_TICKS then
+    local sources = supply_sources(entity)
+    if not sources or free_count(sources, p.name, p.quality, p) <= 0 then cancel_request(unit) end
+  end
 end
 
 local function service(entity)
-  if entity.item_request_proxy then return end -- a delivery is already on its way
   local kind = kind_of(entity.prototype)
   if not kind then return end
-  if kind == "reactor" and not cfg.reactors then return end
-  if kind == "nutrients" and not cfg.biochambers then return end
-  if kind == "heater" and not cfg.heaters then return end
+  local proxy = entity.item_request_proxy
+  if proxy then return check_open_request(entity, kind, proxy) end -- a delivery is already on its way
+  storage.pending[entity.unit_number] = nil -- (a finished request; refresh_pending would forget it too)
+  if not enabled(kind) then return end
+  if entity.to_be_deconstructed() or entity.to_be_upgraded() then return end -- don't fuel what's being removed
   if kind == "vehicle" then
     local moving = entity.train and entity.train.speed ~= 0 or (not entity.train and entity.speed ~= 0)
     if moving then return end -- robots can't fuel a moving vehicle
   end
   local inv = entity.get_fuel_inventory()
   if not inv or #inv == 0 then return end
-  local candidates = candidates_for(entity)
-  local available = supply_counter(entity)
-  if not available then return end
-
-  local modules, removal = {}, {}
 
   -- used-up fuel (spent fuel cells): carry it away
+  local removal = {}
   if cfg.remove_burnt then
     local burnt = entity.get_burnt_result_inventory()
     if burnt then
@@ -275,76 +619,20 @@ local function service(entity)
     end
   end
 
-  -- the player picked a fuel for this machine: use only that
+  -- cheap checks first: most burners are full, and finding the networks costs more
+  local stacks = stacks_of(inv)
   local choice = storage.choices[entity.unit_number]
-  if choice then
-    local keep = amount_for(kind, choice.name)
-    local total = inv.get_item_count({name = choice.name, quality = choice.quality})
-    local others, slot = {}, nil
-    for i = 1, #inv do
-      local s = inv[i]
-      if s.valid_for_read and not (s.name == choice.name and s.quality.name == choice.quality) then
-        table.insert(others, {name = s.name, quality = s.quality.name, count = s.count, index = i - 1})
-      elseif s.valid_for_read and slot == nil then
-        slot = i - 1
-      end
-    end
-    local have = available(choice.name, choice.quality)
-    if #others > 0 and have > 0 then
-      -- swap the other fuel out (vehicles are standing still here; machines can be swapped any time)
-      for _, o in ipairs(others) do table.insert(removal, removal_of(o, FUEL)) end
-      table.insert(modules, insert_plan(choice.name, choice.quality, math.min(keep, have), slot or others[1].index))
-    elseif #others == 0 and total < math.max(1, math.floor(keep * cfg.refill)) and have > 0 then
-      table.insert(modules, insert_plan(choice.name, choice.quality, math.min(keep - total, have), slot or 0))
-    end
-    return send(entity, modules, removal)
+  if choice and cfg.never[choice.name] then choice = nil end
+  if #removal == 0 and #stacks > 0 and not choice and not (kind == "vehicle" and cfg.vehicle_upgrade) then
+    local s = stacks[1]
+    if total_of(stacks, s.name, s.quality) >= refill_below(amount_for(kind, s.name)) then return end
   end
+  local sources = supply_sources(entity)
+  if not sources then return end
 
-  local loaded = first_stack(inv)
-  if not loaded then
-    local pick = choose(kind, candidates, available)
-    if pick then
-      table.insert(modules, insert_plan(pick.name, pick.quality, math.min(amount_for(kind, pick.name), pick.have), 0))
-    end
-    return send(entity, modules, removal)
-  end
-
-  local loaded_fuel = allowed(candidates, loaded.name)
-  if not loaded_fuel then return send(entity, modules, removal) end -- fuel the player chose to put in: leave it
-
-  -- vehicles: swap for a full load of better fuel
-  if kind == "vehicle" and cfg.vehicle_upgrade then
-    for _, f in ipairs(candidates) do
-      for _, q in ipairs(qualities()) do
-        local better = f.bonus > loaded_fuel.bonus or (f.name == loaded.name and q.level > loaded.level)
-        if better then
-          local keep = amount_for(kind, f.name)
-          if available(f.name, q.name) >= keep then
-            table.insert(removal, removal_of(loaded, FUEL))
-            table.insert(modules, insert_plan(f.name, q.name, keep, loaded.index))
-            return send(entity, modules, removal)
-          end
-        end
-      end
-    end
-  end
-
-  -- running low: top up with the same fuel, or put another fuel in a free slot
-  local keep = amount_for(kind, loaded.name)
-  local total = inv.get_item_count({name = loaded.name, quality = loaded.quality})
-  if total < math.max(1, math.floor(keep * cfg.refill)) then
-    local have = available(loaded.name, loaded.quality)
-    if have > 0 then
-      table.insert(modules, insert_plan(loaded.name, loaded.quality, math.min(keep - total, have), loaded.index))
-    else
-      local slot = first_empty_slot(inv)
-      local pick = slot and choose(kind, candidates, available)
-      if pick then
-        table.insert(modules, insert_plan(pick.name, pick.quality, math.min(amount_for(kind, pick.name), pick.have), slot))
-      end
-    end
-  end
-  send(entity, modules, removal)
+  if choice then return service_choice(entity, kind, inv, stacks, sources, choice, removal) end
+  if kind == "vehicle" then return service_vehicle(entity, inv, stacks, sources, removal) end
+  service_machine(entity, kind, inv, stacks, sources, removal)
 end
 
 ---------------------------------------------------------------------------------------------------------
@@ -388,6 +676,44 @@ local function init_storage()
   storage.cursor = storage.cursor or 1
   storage.choices = storage.choices or {} -- unit_number -> {name, quality}: fuel the player picked
   storage.open_entity = storage.open_entity or {} -- player index -> the machine whose window is open
+  storage.pending = storage.pending or {} -- the mod's open requests (see "The mod's open requests")
+  storage.reserved = storage.reserved or {}
+  storage.mined = storage.mined or {} -- picks of burners mined this tick, by spot (see on_mined)
+  storage.mined_tick = storage.mined_tick or -1
+end
+
+-- Saves from 0.1.0 have no record of the requests that version made, and some may be stuck. Adopt every open
+-- request on a burner that only brings fuel (and maybe takes used-up fuel away), so a stuck one is cancelled
+-- like any other.
+local function adopt_open_requests()
+  for unit, entity in pairs(storage.burners) do
+    local proxy = entity.valid and not storage.pending[unit] and entity.item_request_proxy
+    if proxy then
+      local reqs = proxy.item_requests
+      local only_fuel = true
+      for _, r in pairs(reqs) do
+        local item = prototypes.item[r.name]
+        if not (item and item.fuel_value and item.fuel_value > 0) then only_fuel = false end
+      end
+      if only_fuel then
+        -- Checked straight away: a hopeless one (none of its fuel left, or no supply in reach - say it was a
+        -- personal roboport's) is cancelled at the burner's next check.
+        local first = reqs[1]
+        local p = {proxy = proxy, remaining = 0, removing = removal_left(proxy), progress_tick = game.tick - STALE_TICKS}
+        if first then
+          local sources = supply_sources(entity)
+          p.name, p.quality = first.name, first.quality or "normal"
+          p.key = item_key(p.name, p.quality)
+          p.supply = sources and sources[1].id or "none"
+          for _, r in pairs(reqs) do
+            if r.name == p.name and (r.quality or "normal") == p.quality then p.remaining = p.remaining + r.count end
+          end
+        end
+        storage.pending[unit] = p
+      end
+    end
+  end
+  refresh_pending()
 end
 
 script.on_init(function()
@@ -404,7 +730,9 @@ script.on_configuration_changed(function()
   reset_caches()
   kind_cache = {}
   burner_types = nil
+  mobile_cache = {}
   scan_all()
+  adopt_open_requests()
 end)
 
 script.on_event(defines.events.on_runtime_mod_setting_changed, function(e)
@@ -414,24 +742,70 @@ script.on_event(defines.events.on_runtime_mod_setting_changed, function(e)
   end
 end)
 
-local set_choice -- defined below
-local function on_built(e)
-  add_burner(e.entity)
-  local tag = e.tags and e.tags.sf_fuel
-  if tag and e.entity and e.entity.valid then set_choice(e.entity, tag.name, tag.quality) end
+local built_filter = {}
+for _, t in pairs(get_burner_types()) do table.insert(built_filter, {filter = "type", type = t}) end
+local function on_event_filtered(ev, handler)
+  if #built_filter > 0 then script.on_event(ev, handler, built_filter) else script.on_event(ev, handler) end
 end
-local function register_build_events()
-  local filter = {}
-  for _, t in pairs(get_burner_types()) do table.insert(filter, {filter = "type", type = t}) end
-  for _, ev in pairs({defines.events.on_built_entity, defines.events.on_robot_built_entity,
-                      defines.events.on_space_platform_built_entity, defines.events.script_raised_built,
-                      defines.events.script_raised_revive}) do
-    if #filter > 0 then script.on_event(ev, on_built, filter) else script.on_event(ev, on_built) end
-  end
-end
-register_build_events()
 
-script.on_event(defines.events.on_tick, function()
+local set_choice -- defined below
+
+local function spot_key(entity)
+  local pos = entity.position
+  return entity.surface.index .. ":" .. pos.x .. ":" .. pos.y
+end
+
+-- A burner with a picked fuel was mined. If a new one is built on the same spot in the same tick, that was an
+-- upgrade (quality, or stone -> steel furnace) or a fast-replace, and the new one keeps the pick (see on_built).
+local function on_mined(e)
+  local entity = e.entity
+  local choice = entity and entity.valid and entity.unit_number and storage.choices[entity.unit_number]
+  if not choice then return end
+  if storage.mined_tick ~= game.tick then
+    storage.mined = {}
+    storage.mined_tick = game.tick
+  end
+  storage.mined[spot_key(entity)] = choice
+end
+for _, ev in pairs({defines.events.on_player_mined_entity, defines.events.on_robot_mined_entity,
+                    defines.events.on_space_platform_mined_entity}) do
+  on_event_filtered(ev, on_mined)
+end
+
+local function on_built(e)
+  local entity = e.entity
+  add_burner(entity)
+  if not (entity and entity.valid) then return end
+  local tag = e.tags and e.tags.sf_fuel
+  if not tag and storage.mined_tick == game.tick then tag = storage.mined[spot_key(entity)] end
+  if tag then set_choice(entity, tag.name, tag.quality) end
+end
+for _, ev in pairs({defines.events.on_built_entity, defines.events.on_robot_built_entity,
+                    defines.events.on_space_platform_built_entity, defines.events.script_raised_built,
+                    defines.events.script_raised_revive}) do
+  on_event_filtered(ev, on_built)
+end
+
+-- A burner with a picked fuel was destroyed: its ghost remembers the pick, so the rebuilt one gets it back.
+on_event_filtered(defines.events.on_post_entity_died, function(e)
+  local choice = e.unit_number and storage.choices[e.unit_number]
+  local ghost = e.ghost
+  if not (choice and ghost and ghost.valid) then return end
+  local tags = ghost.tags or {}
+  tags.sf_fuel = {name = choice.name, quality = choice.quality}
+  ghost.tags = tags
+end)
+
+-- Another mod copied a burner (e.g. a spaceship mod moving a ship): the copy is looked after too, with its pick.
+on_event_filtered(defines.events.on_entity_cloned, function(e)
+  add_burner(e.destination)
+  local choice = e.source.valid and e.source.unit_number and storage.choices[e.source.unit_number]
+  if choice and e.destination.valid then set_choice(e.destination, choice.name, choice.quality) end
+end)
+
+-- Check a few burners each tick, in rotation. Never more than the whole list once per CHECK_INTERVAL.
+script.on_event(defines.events.on_tick, function(e)
+  if e.tick % CHECK_INTERVAL == 0 then refresh_pending() end
   local queue = storage.queue
   local n = #queue
   if n == 0 then return end
@@ -445,8 +819,10 @@ script.on_event(defines.events.on_tick, function()
       service(entity)
       i = i + 1
     else
+      -- the burner is gone: drop it (swap the last entry into its place)
       storage.burners[id] = nil
       storage.choices[id] = nil
+      cancel_request(id)
       queue[i] = queue[#queue]
       queue[#queue] = nil
     end
@@ -465,20 +841,24 @@ local function pickable_names(entity)
   local cats = as_set(entity.prototype.burner_prototype.fuel_categories)
   local names = {}
   for _, f in ipairs(all_fuels()) do
-    local fits = false
-    for c in pairs(f.categories) do if cats[c] then fits = true break end end
-    if fits and not cfg.never[f.name] then table.insert(names, f.name) end
+    if burns(cats, f) and not cfg.never[f.name] then table.insert(names, f.name) end
   end
   return names
 end
 
 set_choice = function(entity, name, quality)
   if not (entity and entity.valid and entity.unit_number and kind_of(entity.prototype)) then return end
+  quality = quality or "normal"
   local ok = false
-  if name then
+  if name and prototypes.quality[quality] then -- (a blueprint from a game with other mods may name anything)
     for _, n in pairs(pickable_names(entity)) do if n == name then ok = true break end end
   end
-  storage.choices[entity.unit_number] = ok and {name = name, quality = quality or "normal"} or nil
+  local old = storage.choices[entity.unit_number]
+  local new = ok and {name = name, quality = quality} or nil
+  storage.choices[entity.unit_number] = new
+  -- a different pick takes effect at once: withdraw the request made for the old one
+  local same = (old == nil and new == nil) or (old and new and old.name == new.name and old.quality == new.quality)
+  if not same then cancel_request(entity.unit_number) end
 end
 
 local PANEL = "sf_panel"
@@ -540,8 +920,11 @@ script.on_event(defines.events.on_gui_closed, function(e)
   if e.entity then close_panel(game.get_player(e.player_index)) end
 end)
 
+-- Only react to this mod's own buttons (another mod could use the same element names).
+local function ours(element) return element and element.valid and element.get_mod() == script.mod_name end
+
 script.on_event(defines.events.on_gui_elem_changed, function(e)
-  if e.element.name ~= "sf_pick" then return end
+  if not (ours(e.element) and e.element.name == "sf_pick") then return end
   local player = game.get_player(e.player_index)
   local entity = storage.open_entity[player.index]
   if not (entity and entity.valid) then return end
@@ -551,7 +934,7 @@ script.on_event(defines.events.on_gui_elem_changed, function(e)
 end)
 
 script.on_event(defines.events.on_gui_click, function(e)
-  if e.element.name ~= "sf_auto" then return end
+  if not (ours(e.element) and e.element.name == "sf_auto") then return end
   local player = game.get_player(e.player_index)
   local entity = storage.open_entity[player.index]
   if entity and entity.valid then set_choice(entity, nil) end
@@ -590,9 +973,14 @@ script.on_event(defines.events.on_player_setup_blueprint, function(e)
 end)
 
 remote.add_interface("smart-fuel", {
-  -- what kind of burner the mod thinks this is: "vehicle", "stationary", "reactor", "nutrients" or nil
+  -- what kind of burner the mod thinks this is: "vehicle", "stationary", "reactor", "nutrients", "heater" or nil
   kind = function(entity) return entity and entity.valid and kind_of(entity.prototype) or nil end,
   -- pick the fuel for one machine (nil name = back to automatic), or read the pick
-  set_fuel = function(entity, name, quality) set_choice(entity, name, quality) end,
+  set_fuel = function(entity, name, quality)
+    -- (another mod may call this from its own on_init while a game loads, before this mod has read its settings)
+    if not cfg.never then read_settings() end
+    if not storage.pending then init_storage() end
+    set_choice(entity, name, quality)
+  end,
   get_fuel = function(entity) return entity and entity.valid and entity.unit_number and storage.choices[entity.unit_number] or nil end,
 })

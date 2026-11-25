@@ -1,14 +1,14 @@
 Everything that burns fuel keeps itself fuelled - furnaces, boilers, burner drills and inserters, locomotives, cars,
-tanks, nuclear reactors, biochambers, heating towers (optional) and modded burners. Construction robots bring the fuel
+tanks, nuclear and fusion reactors, biochambers, captive spawners, heating towers (optional) and modded burners. Construction robots bring the fuel
 from the logistic network; on space platforms the hub throws it across. No chests, no extra buildings.
 
 ## Which fuel
 | Machine | Fuel |
 |---|---|
-| Locomotives, cars, tanks | The **best** fuel: biggest speed + acceleration bonus (nuclear > rocket > solid > coal). Worse fuel is swapped out while the vehicle stands still. |
-| Furnaces, boilers, burner drills and inserters | The **most plentiful basic fuel** (coal, wood, carbon...). Solid fuel only when there is no basic fuel. Never rocket or nuclear fuel (an editable list). |
-| Nuclear reactors | A few fuel cells (2 by default); used-up cells are carried away. |
-| Biochambers | A small amount of nutrients (20 by default), because they spoil. |
+| Locomotives, cars, tanks | The **best** fuel: biggest speed + acceleration bonus (nuclear > rocket > solid > coal; higher quality adds to it). Worse fuel is swapped out while the vehicle stands still - the new fuel goes in first, so a vehicle is never left empty. |
+| Furnaces, boilers, burner drills and inserters | The **most plentiful basic fuel** (coal, wood, carbon...), then spoilage, and solid fuel only when there is neither. Never rocket or nuclear fuel (an editable list). |
+| Nuclear and fusion reactors | A few fuel cells (2 by default); used-up cells are carried away. |
+| Biochambers, captive spawners | A small amount of nutrients (20 by default), because they spoil; captive spawners get bioflux. |
 | Heating towers | Like furnaces - **off by default**, because they burn about 40 MW. |
 
 - **Pick the fuel yourself:** open a machine or locomotive and use the **Fuel** panel beside its window. A picked fuel is
@@ -16,6 +16,12 @@ from the logistic network; on space platforms the hub throws it across. No chest
   copies the choice, and blueprints remember it.
 - Machines that inserters keep full never run low, so the mod never touches them.
 - Fuel the player put in by hand that the rules wouldn't choose is left alone.
+- Fuel that spoils (fruit, mash, jelly, eggs - eggs hatch!) and seeds are never chosen automatically, unless a machine
+  burns nothing else. Quality fuel is only used when it's better (vehicle bonus) or there's nothing else.
+- Machines share a small stock: none asks for fuel another one is already waiting for. A request that gets no delivery
+  for 20 seconds while its fuel is gone is cancelled, and the machine gets whatever fuel there is.
+- The fuel you carry is never handed out (personal roboports and spidertrons don't count as a supply unless you turn
+  that on).
 
 ## Settings (map settings)
 | Setting | Default |
@@ -29,6 +35,7 @@ from the logistic network; on space platforms the hub throws it across. No chest
 | Feed biochambers / nutrients to keep | on / 20 |
 | Fuel heating towers | off |
 | Take away used-up fuel | on |
+| Use fuel carried by players and spidertrons | off |
 | Machines checked per tick | 20 |
 
 ## For mod authors

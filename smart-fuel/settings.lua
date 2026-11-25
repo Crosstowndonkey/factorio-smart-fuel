@@ -23,5 +23,6 @@ data:extend({
   int("sf-nutrient-keep", 20, 1, 200, "i"),
   bool("sf-heating-towers", false, "i2"),
   bool("sf-remove-burnt", true, "j"),
+  bool("sf-use-personal-roboports", false, "j2"),
   int("sf-per-tick", 20, 1, 500, "k"),
 })
