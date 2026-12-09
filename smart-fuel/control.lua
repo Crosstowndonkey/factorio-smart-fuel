@@ -573,6 +573,26 @@ local function enabled(kind)
   return true
 end
 
+-- A setting changed after this request was made: its fuel is now banned for this burner, or it only takes
+-- used-up fuel away and that is switched off. (Robots carrying the fuel take it back to storage. A vehicle swap
+-- puts the new fuel in before the old comes out, so cancelling it never leaves the vehicle empty.)
+local function no_longer_allowed(entity, kind, p)
+  if p.name then
+    if cfg.never[p.name] then return true end
+    local machine = kind == "stationary" or kind == "heater"
+    if machine and cfg.stationary_never[p.name] and not storage.choices[entity.unit_number] then return true end
+  end
+  if p.remaining == 0 and p.removing > 0 and not cfg.remove_burnt then
+    for _, plan in pairs(p.proxy.removal_plan or {}) do
+      for _, pos in pairs(plan.items.in_inventory or {}) do
+        if pos.inventory ~= BURNT then return false end
+      end
+    end
+    return true
+  end
+  return false
+end
+
 -- A request is already open for this burner. Other people's requests (from a blueprint) are left alone.
 -- One of ours is cancelled if the burner is about to be removed; if nothing has been delivered for a while and
 -- there is no fuel left for it (the next check fuels the burner with what there is); or if all it still waits
@@ -581,7 +601,7 @@ local function check_open_request(entity, kind, proxy)
   local unit = entity.unit_number
   local p = storage.pending[unit]
   if not (p and p.proxy.valid and p.proxy == proxy) then return end
-  if entity.to_be_deconstructed() or entity.to_be_upgraded() or not enabled(kind) then
+  if entity.to_be_deconstructed() or entity.to_be_upgraded() or not enabled(kind) or no_longer_allowed(entity, kind, p) then
     cancel_request(unit)
   elseif p.remaining == 0 then
     if p.removing > 0 and needs_fuel(entity, kind) then cancel_request(unit) end
@@ -683,15 +703,14 @@ local function init_storage()
   storage.mined_tick = storage.mined_tick or -1
 end
 
--- Saves from 0.1.0 have no record of the requests that version made, and some may be stuck. Adopt every open
--- request on a burner that only brings fuel (and maybe takes used-up fuel away), so a stuck one is cancelled
--- like any other.
+-- 0.1.0 did not record its proxies and only ever requested one kind of fuel at a time.
+-- Leave multi-item proxies alone: they came from somewhere else.
 local function adopt_open_requests()
   for unit, entity in pairs(storage.burners) do
     local proxy = entity.valid and not storage.pending[unit] and entity.item_request_proxy
     if proxy then
       local reqs = proxy.item_requests
-      local only_fuel = true
+      local only_fuel = #reqs <= 1
       for _, r in pairs(reqs) do
         local item = prototypes.item[r.name]
         if not (item and item.fuel_value and item.fuel_value > 0) then only_fuel = false end
@@ -725,7 +744,7 @@ end)
 
 script.on_load(function() read_settings() end)
 
-script.on_configuration_changed(function()
+script.on_configuration_changed(function(e)
   init_storage()
   read_settings()
   reset_caches()
@@ -733,13 +752,28 @@ script.on_configuration_changed(function()
   burner_types = nil
   mobile_cache = {}
   scan_all()
-  adopt_open_requests()
+  for unit, choice in pairs(storage.choices) do
+    if not (prototypes.item[choice.name] and prototypes.quality[choice.quality]) then
+      storage.choices[unit] = nil
+      cancel_request(unit)
+    end
+  end
+  local change = e.mod_changes and e.mod_changes[script.mod_name]
+  if change and change.old_version == "0.1.0" then adopt_open_requests() else refresh_pending() end
 end)
 
 script.on_event(defines.events.on_runtime_mod_setting_changed, function(e)
   if e.setting:sub(1, 3) == "sf-" then
     read_settings()
     reset_caches()
+    -- a fuel just banned or a feature just switched off: withdraw the requests it affects at once
+    for unit, p in pairs(storage.pending) do
+      local entity = storage.burners[unit]
+      if p.proxy.valid and entity and entity.valid then
+        local kind = kind_of(entity.prototype)
+        if kind and (not enabled(kind) or no_longer_allowed(entity, kind, p)) then cancel_request(unit) end
+      end
+    end
   end
 end)
 
@@ -779,7 +813,7 @@ local function on_built(e)
   if not (entity and entity.valid) then return end
   local tag = e.tags and e.tags.sf_fuel
   if not tag and storage.mined_tick == game.tick then tag = storage.mined[spot_key(entity)] end
-  if tag then set_choice(entity, tag.name, tag.quality) end
+  if type(tag) == "table" then set_choice(entity, tag.name, tag.quality) end
 end
 for _, ev in pairs({defines.events.on_built_entity, defines.events.on_robot_built_entity,
                     defines.events.on_space_platform_built_entity, defines.events.script_raised_built,
@@ -804,9 +838,14 @@ on_event_filtered(defines.events.on_entity_cloned, function(e)
   if choice and e.destination.valid then set_choice(e.destination, choice.name, choice.quality) end
 end)
 
+local close_stale_panels -- defined with the GUI handlers below
+
 -- Check a few burners each tick, in rotation. Never more than the whole list once per CHECK_INTERVAL.
 script.on_event(defines.events.on_tick, function(e)
-  if e.tick % CHECK_INTERVAL == 0 then refresh_pending() end
+  if e.tick % CHECK_INTERVAL == 0 then
+    refresh_pending()
+    close_stale_panels()
+  end
   local queue = storage.queue
   local n = #queue
   if n == 0 then return end
@@ -847,6 +886,8 @@ local function pickable_names(entity)
   return names
 end
 
+local refresh_panel -- a pick can change from another player's panel, a paste or a remote call
+
 set_choice = function(entity, name, quality)
   if not (entity and entity.valid and entity.unit_number and kind_of(entity.prototype)) then return end
   quality = quality or "normal"
@@ -860,6 +901,12 @@ set_choice = function(entity, name, quality)
   -- a different pick takes effect at once: withdraw the request made for the old one
   local same = (old == nil and new == nil) or (old and new and old.name == new.name and old.quality == new.quality)
   if not same then cancel_request(entity.unit_number) end
+  for player_index, opened in pairs(storage.open_entity) do
+    if opened == entity then
+      local player = game.get_player(player_index)
+      if player then refresh_panel(player) end
+    end
+  end
 end
 
 local PANEL = "sf_panel"
@@ -875,6 +922,18 @@ local function close_panel(player)
   local old = player.gui.relative[PANEL]
   if old then old.destroy() end
   storage.open_entity[player.index] = nil
+end
+
+-- Destroying the entity or losing the player can close the game window without a GUI event.
+close_stale_panels = function()
+  for player_index, entity in pairs(storage.open_entity) do
+    local player = game.get_player(player_index)
+    if not player then
+      storage.open_entity[player_index] = nil
+    elseif not entity.valid or player.opened ~= entity then
+      close_panel(player)
+    end
+  end
 end
 
 local function status_caption(choice) return choice and {"sf-gui.locked"} or {"sf-gui.auto"} end
@@ -902,7 +961,7 @@ local function open_panel(player, entity)
   status.style.maximal_width = 220
 end
 
-local function refresh_panel(player)
+refresh_panel = function(player)
   local frame = player.gui.relative[PANEL]
   local entity = storage.open_entity[player.index]
   if not (frame and entity and entity.valid and frame.sf_status) then return end
@@ -931,7 +990,6 @@ script.on_event(defines.events.on_gui_elem_changed, function(e)
   if not (entity and entity.valid) then return end
   local v = e.element.elem_value
   if v then set_choice(entity, v.name, v.quality) else set_choice(entity, nil) end
-  refresh_panel(player)
 end)
 
 script.on_event(defines.events.on_gui_click, function(e)
@@ -939,7 +997,6 @@ script.on_event(defines.events.on_gui_click, function(e)
   local player = game.get_player(e.player_index)
   local entity = storage.open_entity[player.index]
   if entity and entity.valid then set_choice(entity, nil) end
-  refresh_panel(player)
 end)
 
 -- Shift + right-click, Shift + left-click: the fuel choice is copied too.

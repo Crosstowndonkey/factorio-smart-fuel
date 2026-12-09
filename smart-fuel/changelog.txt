@@ -1,4 +1,14 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.1.3
+Date: 2026-12-09
+  Bugfixes:
+    - Removing a mod that provided a picked fuel or quality left the machine waiting for fuel that no longer exists. It now goes back to choosing its fuel automatically.
+    - Loading a save after a mod change could cancel fuel requests made by other mods or players. Only saves from 0.1.0 need their old requests recovered, and requests for more than one item type are left alone.
+    - The Fuel panel now updates while it is open when someone else changes the pick, and is cleared if the machine disappears.
+    - A malformed fuel tag on a newly built machine no longer crashes the game.
+  Changes:
+    - Changing a setting now takes effect on deliveries already on their way: a fuel you add to a "never" list, or used-up fuel cells once "Take away used-up fuel" is off, are no longer delivered or carried off. Robots take the fuel back to storage.
+---------------------------------------------------------------------------------------------------
 Version: 0.1.2
 Date: 2026-11-25
   Bugfixes:

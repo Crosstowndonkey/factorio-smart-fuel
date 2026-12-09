@@ -8,7 +8,12 @@ WORK="$(mktemp -d)"
 trap '[ -n "$KEEP" ] || rm -rf "$WORK"' EXIT
 [ -n "$KEEP" ] && echo "WORK=$WORK"
 mkdir -p "$WORK/mods" "$WORK/write"
-ln -s "$ROOT/smart-fuel" "$WORK/mods/smart-fuel"
+cp -R "$ROOT/smart-fuel" "$WORK/mods/smart-fuel"
+# Only a mod may change its own settings. Give the test copy (never the real mod) a way for the harness to do it.
+cat >> "$WORK/mods/smart-fuel/control.lua" <<'LUA'
+
+remote.add_interface("sf-test-settings", {set = function(name, value) settings.global[name] = {value = value} end})
+LUA
 ln -s "$ROOT/tests/sf-tests" "$WORK/mods/sf-tests"
 cat > "$WORK/mods/mod-list.json" <<JSON
 {"mods":[{"name":"base","enabled":true},{"name":"space-age","enabled":true},{"name":"quality","enabled":true},
@@ -44,7 +49,16 @@ grep -q "Error" "$WORK/migration.log" && sed -n "/Error/,+12p" "$WORK/migration.
 # The base game alone (no Space Age, no Quality mod: the "normal" quality is hidden there). SF_SRC=<dir> tests another
 # copy of the mod (used to prove a bug on an old version).
 mkdir -p "$WORK/base/mods"
-ln -s "${SF_SRC:-$ROOT/smart-fuel}" "$WORK/base/mods/smart-fuel"
+cp -R "${SF_SRC:-$ROOT/smart-fuel}" "$WORK/base/mods/smart-fuel"
+# Lua cannot raise on_gui_opened. Call the real handler from a test-only copy of the mod.
+cat >> "$WORK/base/mods/smart-fuel/control.lua" <<'LUA'
+
+if script.test_arg == "sf-gui" then
+  remote.add_interface("sf-gui-driver", {open = function(player_index, entity)
+    script.get_event_handler(defines.events.on_gui_opened){player_index = player_index, entity = entity}
+  end})
+end
+LUA
 ln -s "$ROOT/tests/sf-baseonly" "$WORK/base/mods/sf-baseonly"
 cat > "$WORK/base/mods/mod-list.json" <<JSON
 {"mods":[{"name":"base","enabled":true},{"name":"space-age","enabled":false},{"name":"quality","enabled":false},
@@ -56,3 +70,26 @@ JSON
   --benchmark-ticks 3010 --benchmark-runs 1 > "$WORK/base.log" 2>&1 || true
 grep -E "^STA" "$WORK/base.log" || true
 grep -q "Error" "$WORK/base.log" && sed -n "/Error/,+12p" "$WORK/base.log" | head -30 || true
+
+# Run the fuel panel checks with a real test player and GUI elements.
+"$FACTORIO" -c "$WORK/config.ini" --mod-directory "$WORK/base/mods" --test-save "$WORK/base.zip" \
+  --test-ticks 70 --test-arg sf-gui > "$WORK/gui.log" 2>&1 || true
+grep -E "^STA" "$WORK/gui.log" || true
+grep -q "Error" "$WORK/gui.log" && sed -n "/Error/,+12p" "$WORK/gui.log" | head -30 || true
+
+# An expansion save from 0.1.2 with saved picks and a foreign proxy, reloaded with only the base game.
+mkdir -p "$WORK/release/mods"
+git -C "$ROOT" archive a97c8cb smart-fuel | tar -x -C "$WORK/release/mods"
+ln -s "$ROOT/tests/sf-migration" "$WORK/release/mods/sf-migration"
+\cp -f "$WORK/old/mods/mod-list.json" "$WORK/release/mods/mod-list.json"
+"$FACTORIO" -c "$WORK/config.ini" --mod-directory "$WORK/release/mods" --create "$WORK/expansion.zip" --map-gen-settings "$ROOT/tests/map-gen-settings.json" > "$WORK/expansion-create.log" 2>&1 || { cat "$WORK/expansion-create.log"; exit 1; }
+ln -s "$ROOT/tests/sf-migration" "$WORK/base/mods/sf-migration"
+cat > "$WORK/base/mods/mod-list.json" <<JSON
+{"mods":[{"name":"base","enabled":true},{"name":"space-age","enabled":false},{"name":"quality","enabled":false},
+{"name":"elevated-rails","enabled":false},{"name":"recycler","enabled":false},
+{"name":"smart-fuel","enabled":true},{"name":"sf-baseonly","enabled":false},{"name":"sf-migration","enabled":true}]}
+JSON
+"$FACTORIO" -c "$WORK/config.ini" --mod-directory "$WORK/base/mods" --benchmark "$WORK/expansion.zip" \
+  --benchmark-ticks 1510 --benchmark-runs 1 > "$WORK/expansion.log" 2>&1 || true
+grep -E "^STA" "$WORK/expansion.log" || true
+grep -q "Error" "$WORK/expansion.log" && sed -n "/Error/,+12p" "$WORK/expansion.log" | head -30 || true

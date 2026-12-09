@@ -164,10 +164,53 @@ function qa.setup(f)
   -- 13. a space platform: the hub supplies fuel
   local platform = f.create_space_platform{name = "sf-test", planet = "nauvis", starter_pack = "space-platform-starter-pack"}
   Q.platform = platform
+
+  -- No new cells in storage: the robots should still take away the spent ones.
+  Q.spent_chest = base(s, f, 6000, {}, nil, 1)
+  Q.spent_reactor = place(s, f, "nuclear-reactor", 6030, 25)
+  Q.spent_reactor.get_burnt_result_inventory().insert{name = "depleted-uranium-fuel-cell", count = 3}
+
+  -- 14. a setting changed while robots are on their way: requests it no longer allows are withdrawn at once.
+  -- The machines are built late (see on_tick), when the rest of the test base has settled, and each setting is
+  -- put back one tick later.
+  base(s, f, 6400, {{name = "wood", count = 300}})
+  Q.ban = {}
+end
+
+-- 14: build at `at`; when its request appears, change `setting`; one tick later note whether the request is
+-- gone and put the setting back.
+local BAN_STEPS = {
+  {key = "never", at = 4100, setting = "sf-never", value = "wood",
+    build = function(s, f) return place(s, f, "stone-furnace", 6390, 25) end},
+  {key = "stationary", at = 4400, setting = "sf-stationary-never", value = "rocket-fuel, nuclear-fuel, wood",
+    build = function(s, f) return place(s, f, "stone-furnace", 6400, 25) end},
+  {key = "burnt", at = 4700, setting = "sf-remove-burnt", value = false,
+    build = function(s, f)
+      local r = place(s, f, "nuclear-reactor", 6420, 25)
+      r.get_burnt_result_inventory().insert{name = "depleted-uranium-fuel-cell", count = 3}
+      return r
+    end},
+}
+local function ban_step(Q, tick)
+  for _, step in ipairs(BAN_STEPS) do
+    local st = Q.ban[step.key]
+    if tick == step.at then
+      Q.ban[step.key] = {entity = step.build(game.surfaces.nauvis, game.forces.player)}
+    elseif st and not st.changed and st.entity.item_request_proxy then
+      st.old = settings.global[step.setting].value
+      remote.call("sf-test-settings", "set", step.setting, step.value)
+      st.changed = tick
+    elseif st and st.changed and not st.restored and tick > st.changed then
+      st.cancelled = st.entity.item_request_proxy == nil
+      remote.call("sf-test-settings", "set", step.setting, st.old)
+      st.restored = true
+    end
+  end
 end
 
 function qa.on_tick(tick)
   local Q = storage.qa
+  ban_step(Q, tick)
   -- 2: take the coal away the moment the furnace asks for it
   if not Q.stuck_done and Q.stuck.item_request_proxy then
     Q.stuck_chest.remove_item{name = "coal", count = 1000}
@@ -208,6 +251,19 @@ end
 function qa.final_checks(check)
   local Q = storage.qa
   local s = game.surfaces.nauvis
+
+  local ok, err = pcall(script.raise_script_built, {entity = Q.bogus, tags = {sf_fuel = 42}})
+  check("a malformed fuel tag is ignored", ok and not remote.call("smart-fuel", "get_fuel", Q.bogus), tostring(err))
+
+  for _, key in ipairs({"never", "stationary", "burnt"}) do
+    local st = Q.ban[key] or {}
+    check("a request the settings no longer allow is withdrawn at once (" .. key .. ")",
+      st.restored and st.cancelled, serpent.line({changed = st.changed, cancelled = st.cancelled}))
+  end
+
+  local spent = Q.spent_chest.get_inventory(defines.inventory.chest).get_item_count("depleted-uranium-fuel-cell")
+  check("an empty reactor can send its spent cells to storage without fresh fuel",
+    spent == 3, spent .. " spent cells reached storage")
 
   -- 1
   local fuelled, waiting, texts = 0, 0, {}

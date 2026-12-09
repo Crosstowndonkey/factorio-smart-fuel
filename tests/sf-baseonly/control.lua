@@ -58,6 +58,28 @@ script.on_init(function()
 end)
 
 script.on_event(defines.events.on_tick, function(e)
+  if script.test_arg == "sf-gui" then
+    local player = assert(game.get_player(1))
+    local furnace = storage.T.furnace
+    if e.tick == 1 then
+      player.teleport({10, 8}, furnace.surface)
+      player.opened = furnace
+      remote.call("sf-gui-driver", "open", player.index, furnace)
+    elseif e.tick == 2 then
+      local frame = player.gui.relative.sf_panel
+      check("opening a furnace shows the fuel panel", frame and frame.row and frame.row.sf_pick, tostring(frame))
+      remote.call("smart-fuel", "set_fuel", furnace, "wood", "normal")
+    elseif e.tick == 3 then
+      local frame = player.gui.relative.sf_panel
+      local pick = frame and frame.row.sf_pick.elem_value
+      check("an open fuel panel reflects a changed choice", pick and pick.name == "wood", serpent.line(pick))
+      furnace.destroy()
+    elseif e.tick == 61 then
+      check("destroying the open furnace removes the fuel panel", not player.gui.relative.sf_panel, tostring(player.opened))
+      script.finish_test((storage.failed or 0) == 0)
+    end
+    return
+  end
   if e.tick ~= 3000 then return end
   local T = storage.T
   local normal = prototypes.quality.normal
