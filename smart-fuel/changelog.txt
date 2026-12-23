@@ -1,4 +1,10 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.1.4
+Date: 2026-12-23
+  Bugfixes:
+    - Pasting a blueprint over machines that are already built now gives them the blueprint's picked fuel. Before, only newly built machines got it.
+    - Locomotives and other vehicles that burn nuclear fuel cells (Krastorio 2's nuclear locomotive) asked robots for fuel while moving. They now wait until they stand still, like every other vehicle.
+---------------------------------------------------------------------------------------------------
 Version: 0.1.3
 Date: 2026-12-09
   Bugfixes:

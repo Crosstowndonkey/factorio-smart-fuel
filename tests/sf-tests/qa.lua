@@ -91,6 +91,12 @@ function qa.setup(f)
   Q.driven_car.set_driver(Q.driver)
   Q.ever_empty = {}
 
+  -- 15 / 16 (see the steps below)
+  base(s, f, 6800, {}, nil, 0)
+  base(s, f, 7200, {{name = "uranium-fuel-cell", count = 20}})
+  for y = -38, 38, 2 do s.create_entity{name = "straight-rail", position = {7215, y}, force = f} end
+  Q.nuclear_loco = place(s, f, "sf-nuclear-locomotive", 7215, 0)
+
   -- 5. Space Age fuels: no eggs, seeds or fruit in machines or vehicles; spoilage before solid fuel
   base(s, f, 2000, {{name = "spoilage", count = 1000}, {name = "biter-egg", count = 100}, {name = "yumako", count = 300},
     {name = "yumako-seed", count = 50}, {name = "jellynut", count = 100}, {name = "coal", count = 200}})
@@ -208,8 +214,44 @@ local function ban_step(Q, tick)
   end
 end
 
+-- 15 (0.1.4 pass): a blueprint pasted over a machine that is already standing
+local function paste_over(Q)
+  local s = game.surfaces.nauvis
+  local source = place(s, "player", "stone-furnace", 6800, 15)
+  local inv = game.create_inventory(1)
+  local bp = inv[1]
+  bp.set_stack{name = "blueprint"}
+  bp.create_blueprint{surface = s, force = "player", area = source.selection_box}
+  local function paste(old, tag)
+    local fur = place(s, "player", "stone-furnace", 6810, 15)
+    remote.call("smart-fuel", "set_fuel", fur, old)
+    if tag then bp.set_blueprint_entity_tag(1, "sf_fuel", tag) else bp.set_blueprint_entity_tags(1, {}) end
+    bp.build_blueprint{surface = s, force = "player", position = fur.position, raise_built = true}
+    local c = remote.call("smart-fuel", "get_fuel", fur)
+    fur.destroy()
+    return c and c.name or "none"
+  end
+  Q.paste = {new = paste(nil, {name = "wood", quality = "normal"}), changed = paste("coal", {name = "wood", quality = "normal"}),
+    untagged = paste("coal", nil), bad = paste("coal", {name = "no-such-fuel"}) .. " " .. paste("coal", 42) .. " " .. paste("coal", {name = "wood", quality = {}})}
+  source.destroy()
+  inv.destroy()
+end
+
+-- 16 (0.1.4 pass): a locomotive that burns fuel cells drives past the robots for a while, then stops
+local function nuclear_loco_step(Q, tick)
+  local loco = Q.nuclear_loco
+  if tick < 600 then
+    loco.train.speed = (tick % 200 < 100) and 0.2 or -0.2
+    if tick > 1 and loco.item_request_proxy then Q.asked_while_moving = true end
+  elseif tick == 600 then
+    loco.train.speed = 0
+  end
+end
+
 function qa.on_tick(tick)
   local Q = storage.qa
+  if tick == 100 then paste_over(Q) end
+  nuclear_loco_step(Q, tick)
   ban_step(Q, tick)
   -- 2: take the coal away the moment the furnace asks for it
   if not Q.stuck_done and Q.stuck.item_request_proxy then
@@ -260,6 +302,15 @@ function qa.final_checks(check)
     check("a request the settings no longer allow is withdrawn at once (" .. key .. ")",
       st.restored and st.cancelled, serpent.line({changed = st.changed, cancelled = st.cancelled}))
   end
+
+  -- 15
+  check("a blueprint pasted over a standing furnace sets its pick", Q.paste.new == "wood" and Q.paste.changed == "wood",
+    Q.paste.new .. ", " .. Q.paste.changed)
+  check("a pasted blueprint without a pick, or with a broken one, leaves the furnace's own",
+    Q.paste.untagged == "coal" and Q.paste.bad == "coal coal coal", Q.paste.untagged .. ", " .. Q.paste.bad)
+  -- 16
+  check("a moving locomotive that burns fuel cells asks for nothing", not Q.asked_while_moving, tostring(Q.asked_while_moving))
+  check("... and gets its two cells once it has stopped", count(Q.nuclear_loco, "uranium-fuel-cell") == 2, stacks_text(Q.nuclear_loco))
 
   local spent = Q.spent_chest.get_inventory(defines.inventory.chest).get_item_count("depleted-uranium-fuel-cell")
   check("an empty reactor can send its spent cells to storage without fresh fuel",

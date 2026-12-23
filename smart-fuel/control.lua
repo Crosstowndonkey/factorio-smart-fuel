@@ -619,7 +619,7 @@ local function service(entity)
   storage.pending[entity.unit_number] = nil -- (a finished request; refresh_pending would forget it too)
   if not enabled(kind) then return end
   if entity.to_be_deconstructed() or entity.to_be_upgraded() then return end -- don't fuel what's being removed
-  if kind == "vehicle" then
+  if VEHICLE_TYPES[entity.type] then -- (not `kind`: a modded locomotive can burn fuel cells, like a reactor)
     local moving = entity.train and entity.train.speed ~= 0 or (not entity.train and entity.speed ~= 0)
     if moving then return end -- robots can't fuel a moving vehicle
   end
@@ -821,6 +821,14 @@ for _, ev in pairs({defines.events.on_built_entity, defines.events.on_robot_buil
   on_event_filtered(ev, on_built)
 end
 
+-- A blueprint was pasted over a burner that is already standing: it takes the blueprint's pick, as it takes the rest
+-- of the blueprint's settings. (No pick in the blueprint: the burner keeps its own. On a ghost the game itself
+-- replaces the tags.)
+script.on_event(defines.events.on_blueprint_settings_pasted, function(e)
+  local tag = e.tags and e.tags.sf_fuel
+  if type(tag) == "table" and tag.name then set_choice(e.entity, tag.name, tag.quality, true) end
+end)
+
 -- A burner with a picked fuel was destroyed: its ghost remembers the pick, so the rebuilt one gets it back.
 on_event_filtered(defines.events.on_post_entity_died, function(e)
   local choice = e.unit_number and storage.choices[e.unit_number]
@@ -888,13 +896,14 @@ end
 
 local refresh_panel -- a pick can change from another player's panel, a paste or a remote call
 
-set_choice = function(entity, name, quality)
+set_choice = function(entity, name, quality, keep_if_rejected)
   if not (entity and entity.valid and entity.unit_number and kind_of(entity.prototype)) then return end
   quality = quality or "normal"
   local ok = false
-  if name and prototypes.quality[quality] then -- (a blueprint from a game with other mods may name anything)
+  if type(name) == "string" and type(quality) == "string" and prototypes.quality[quality] then -- (a blueprint from a game with other mods may name anything)
     for _, n in pairs(pickable_names(entity)) do if n == name then ok = true break end end
   end
+  if keep_if_rejected and not ok then return end
   local old = storage.choices[entity.unit_number]
   local new = ok and {name = name, quality = quality} or nil
   storage.choices[entity.unit_number] = new

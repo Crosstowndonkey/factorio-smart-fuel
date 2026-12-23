@@ -17,7 +17,7 @@ from the logistic network; on space platforms the hub throws it across. No chest
 
 - **Pick the fuel yourself:** open a machine or locomotive and use the **Fuel** panel beside its window. A picked fuel is
   the only one used (it may even be rocket fuel in a furnace - a deliberate pick is allowed). Copy / paste settings
-  copies the choice, and blueprints remember it.
+  copies the choice, and blueprints remember it (also when pasted over machines that are already there).
 - Machines that inserters keep full never run low, so the mod never touches them.
 - Fuel the player put in by hand that the rules wouldn't choose is left alone.
 - Fuel that spoils (fruit, mash, jelly, eggs - eggs hatch!) and seeds are never chosen automatically, unless a machine
@@ -50,8 +50,8 @@ remote.call("smart-fuel", "kind", entity) -- "vehicle", "stationary", "reactor",
 ```
 
 ## Development
-- `tools/run_tests.sh` - runs the test harness headless in a throwaway folder on a fixed, enemy-free map (61 checks:
-  `tests/sf-tests` with the 0.1.1 QA scenarios in `qa.lua`, `tests/sf-migration`, which loads a save made with
+- `tools/run_tests.sh` - runs the test harness headless in a throwaway folder on a fixed, enemy-free map (65 checks:
+  `tests/sf-tests` with the QA scenarios in `qa.lua` (and a locomotive that burns fuel cells, from `data.lua`), `tests/sf-migration`, which loads a save made with
   0.1.0 and a 0.1.2 save after disabling the expansions, and `tests/sf-baseonly`, the base game without Space Age
   or the Quality mod, including the Fuel panel). `SF_SRC=<dir>` runs the base-only checks, panel checks and the
   load without expansions on another copy of the mod. It never touches `~/.factorio`.
